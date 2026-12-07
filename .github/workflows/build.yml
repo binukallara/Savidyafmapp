@@ -59,7 +59,7 @@ jobs:
           }
           CFG
           wc -l < ok.txt
-      - name: Build Android
+      - name: Add Android project
         run: |
           npm install --legacy-peer-deps
           cp node_modules/@jofr/capacitor-media-session/dist/plugin.js www/media-session.js
@@ -67,7 +67,25 @@ jobs:
           npx cap sync android
           sed -i "s#</application>#<meta-data android:name=\"com.google.android.gms.ads.APPLICATION_ID\" android:value=\"ca-app-pub-4323944280961871~4270973293\"/></application>#" android/app/src/main/AndroidManifest.xml
           sed -i "s/versionCode [0-9]*/versionCode $BUILD/; s/versionName \"[^\"]*\"/versionName \"1.$BUILD\"/" android/app/build.gradle
-          cd android && ./gradlew assembleRelease
+      - name: App icon and splash from logo
+        continue-on-error: true
+        run: |
+          IM=$(command -v magick || command -v convert)
+          RES=android/app/src/main/res
+          rm -rf $RES/mipmap-anydpi-v26
+          for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            n=${d%%:*}; s=${d##*:}
+            $IM www/logo.png -resize ${s}x${s} $RES/mipmap-$n/ic_launcher.png
+            cp $RES/mipmap-$n/ic_launcher.png $RES/mipmap-$n/ic_launcher_round.png
+            rm -f $RES/mipmap-$n/ic_launcher_foreground.png
+          done
+          find $RES -name splash.png | while read f; do
+            sz=$(identify -format '%wx%h' "$f"); w=${sz%x*}; h=${sz#*x}
+            m=$(( (w<h?w:h)/2 ))
+            $IM -size ${w}x${h} xc:'#061233' \( www/logo.png -resize ${m}x${m} \) -gravity center -composite "$f"
+          done
+      - name: Gradle build
+        run: cd android && ./gradlew assembleRelease
       - name: Signing key (auto-created once)
         env:
           KS_PASS: ${{ secrets.KS_PASS }}
