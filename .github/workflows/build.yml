@@ -65,6 +65,52 @@ jobs:
           cp node_modules/@jofr/capacitor-media-session/dist/plugin.js www/media-session.js
           npx cap add android
           npx cap sync android
+          sed -i 's#</manifest>#<uses-permission android:name="android.permission.WAKE_LOCK"/><uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/></manifest>#' android/app/src/main/AndroidManifest.xml
+          cat > android/app/src/main/java/info/savidya/liveradio/MainActivity.java <<'JAVA'
+          package info.savidya.liveradio;
+          import android.content.Context;
+          import android.net.wifi.WifiManager;
+          import android.os.Bundle;
+          import android.os.PowerManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import com.getcapacitor.BridgeActivity;
+          public class MainActivity extends BridgeActivity {
+            private PowerManager.WakeLock wl;
+            private WifiManager.WifiLock wf;
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              getBridge().getWebView().addJavascriptInterface(new Object() {
+                @JavascriptInterface public void wake(boolean on) { setWake(on); }
+              }, "RSNative");
+            }
+            private synchronized void setWake(boolean on) {
+              try {
+                if (on) {
+                  if (wl == null) {
+                    PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                    wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "radio:play");
+                    wl.setReferenceCounted(false);
+                    WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    wf = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "radio:wifi");
+                    wf.setReferenceCounted(false);
+                  }
+                  if (!wl.isHeld()) wl.acquire();
+                  if (!wf.isHeld()) wf.acquire();
+                } else {
+                  if (wl != null && wl.isHeld()) wl.release();
+                  if (wf != null && wf.isHeld()) wf.release();
+                }
+              } catch (Exception e) {}
+            }
+            private void keep() {
+              try { WebView w = getBridge().getWebView(); w.onResume(); w.resumeTimers(); } catch (Exception e) {}
+            }
+            @Override public void onPause() { super.onPause(); keep(); }
+            @Override public void onStop() { super.onStop(); keep(); }
+            @Override public void onDestroy() { setWake(false); super.onDestroy(); }
+          }
+          JAVA
           sed -i "s#</application>#<meta-data android:name=\"com.google.android.gms.ads.APPLICATION_ID\" android:value=\"ca-app-pub-4323944280961871~4270973293\"/></application>#" android/app/src/main/AndroidManifest.xml
           sed -i "s/versionCode [0-9]*/versionCode $BUILD/; s/versionName \"[^\"]*\"/versionName \"1.$BUILD\"/" android/app/build.gradle
       - name: App icon and splash from logo
