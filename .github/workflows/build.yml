@@ -66,8 +66,10 @@ jobs:
           npx cap add android
           npx cap sync android
           sed -i 's#</manifest>#<uses-permission android:name="android.permission.WAKE_LOCK"/><uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/></manifest>#' android/app/src/main/AndroidManifest.xml
-          cat > android/app/src/main/java/info/savidya/liveradio/MainActivity.java <<'JAVA'
-          package info.savidya.liveradio;
+          MA=$(find android/app/src/main/java -name MainActivity.java | head -1)
+          PKG=$(grep -m1 '^package' "$MA" | sed 's/package //;s/;//')
+          cat > "$MA" <<JAVA
+          package $PKG;
           import android.content.Context;
           import android.net.wifi.WifiManager;
           import android.os.Bundle;
@@ -114,22 +116,24 @@ jobs:
           sed -i "s#</application>#<meta-data android:name=\"com.google.android.gms.ads.APPLICATION_ID\" android:value=\"ca-app-pub-4323944280961871~4270973293\"/></application>#" android/app/src/main/AndroidManifest.xml
           sed -i "s/versionCode [0-9]*/versionCode $BUILD/; s/versionName \"[^\"]*\"/versionName \"1.$BUILD\"/" android/app/build.gradle
       - name: App icon and splash from logo
-        continue-on-error: true
         run: |
-          IM=$(command -v magick || command -v convert)
-          RES=android/app/src/main/res
-          rm -rf $RES/mipmap-anydpi-v26
-          for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
-            n=${d%%:*}; s=${d##*:}
-            $IM www/logo.png -resize ${s}x${s} $RES/mipmap-$n/ic_launcher.png
-            cp $RES/mipmap-$n/ic_launcher.png $RES/mipmap-$n/ic_launcher_round.png
-            rm -f $RES/mipmap-$n/ic_launcher_foreground.png
-          done
-          find $RES -name splash.png | while read f; do
-            sz=$(identify -format '%wx%h' "$f"); w=${sz%x*}; h=${sz#*x}
-            m=$(( (w<h?w:h)/2 ))
-            $IM -size ${w}x${h} xc:'#061233' \( www/logo.png -resize ${m}x${m} \) -gravity center -composite "$f"
-          done
+          pip install pillow -q
+          python3 - <<'PY'
+          import os,glob
+          from PIL import Image
+          logo=Image.open('www/logo.png').convert('RGBA')
+          res='android/app/src/main/res'
+          for n,s in {'mdpi':48,'hdpi':72,'xhdpi':96,'xxhdpi':144,'xxxhdpi':192}.items():
+              d=f'{res}/mipmap-{n}'; os.makedirs(d,exist_ok=True)
+              ic=logo.resize((s,s),Image.LANCZOS); ic.save(f'{d}/ic_launcher.png'); ic.save(f'{d}/ic_launcher_round.png')
+              f=s*9//4; k=int(f*.72)
+              fg=Image.new('RGBA',(f,f),(0,0,0,0)); l=logo.resize((k,k),Image.LANCZOS); fg.paste(l,((f-k)//2,(f-k)//2),l); fg.save(f'{d}/ic_launcher_foreground.png')
+          open(f'{res}/values/ic_launcher_background.xml','w').write('<?xml version="1.0" encoding="utf-8"?><resources><color name="ic_launcher_background">#061233</color></resources>')
+          for p in glob.glob(res+'/**/splash.png',recursive=True):
+              w,h=Image.open(p).size; m=min(w,h)//2
+              bg=Image.new('RGBA',(w,h),(6,18,51,255)); l=logo.resize((m,m),Image.LANCZOS); bg.paste(l,((w-m)//2,(h-m)//2),l); bg.convert('RGB').save(p)
+          print('icons done')
+          PY
       - name: Gradle build
         run: cd android && ./gradlew assembleRelease
       - name: Signing key (auto-created once)
