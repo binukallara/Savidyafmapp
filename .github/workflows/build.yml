@@ -62,59 +62,265 @@ jobs:
       - name: Add Android project
         run: |
           npm install --legacy-peer-deps
-          cp node_modules/@jofr/capacitor-media-session/dist/plugin.js www/media-session.js
           npx cap add android
           npx cap sync android
-          sed -i 's#</manifest>#<uses-permission android:name="android.permission.WAKE_LOCK"/><uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/></manifest>#' android/app/src/main/AndroidManifest.xml
+          M=android/app/src/main/AndroidManifest.xml
           MA=$(find android/app/src/main/java -name MainActivity.java | head -1)
+          DIR=$(dirname "$MA")
           PKG=$(grep -m1 '^package' "$MA" | sed 's/package //;s/;//')
-          cat > "$MA" <<JAVA
+          sed -i 's#</manifest>#<uses-permission android:name="android.permission.WAKE_LOCK"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/><uses-permission android:name="android.permission.POST_NOTIFICATIONS"/></manifest>#' $M
+          grep -q usesCleartextTraffic $M || sed -i 's#<application#<application android:usesCleartextTraffic="true"#' $M
+          sed -i "s#</application>#<service android:name=\"$PKG.RadioService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\"/><meta-data android:name=\"com.google.android.gms.ads.APPLICATION_ID\" android:value=\"ca-app-pub-4323944280961871~4270973293\"/></application>#" $M
+          sed -i "s/versionCode [0-9]*/versionCode $BUILD/; s/versionName \"[^\"]*\"/versionName \"1.$BUILD\"/" android/app/build.gradle
+          cat >> android/app/build.gradle <<'GRADLE'
+          dependencies {
+              implementation 'androidx.media3:media3-exoplayer:1.4.1'
+              implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
+              implementation 'androidx.media:media:1.7.0'
+          }
+          GRADLE
+          cat > "$DIR/MainActivity.java" <<JAVA
           package $PKG;
-          import android.content.Context;
-          import android.net.wifi.WifiManager;
+          import android.Manifest;
+          import android.content.Intent;
+          import android.os.Build;
           import android.os.Bundle;
-          import android.os.PowerManager;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.webkit.JavascriptInterface;
           import android.webkit.WebView;
+          import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
+          import java.lang.ref.WeakReference;
+
           public class MainActivity extends BridgeActivity {
-            private PowerManager.WakeLock wl;
-            private WifiManager.WifiLock wf;
-            @Override public void onCreate(Bundle b) {
-              super.onCreate(b);
-              getBridge().getWebView().addJavascriptInterface(new Object() {
-                @JavascriptInterface public void wake(boolean on) { setWake(on); }
-              }, "RSNative");
-            }
-            private synchronized void setWake(boolean on) {
+            private final Handler h = new Handler(Looper.getMainLooper());
+
+            private void startSvc(final String u, final String t, final String s) {
               try {
-                if (on) {
-                  if (wl == null) {
-                    PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                    wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "radio:play");
-                    wl.setReferenceCounted(false);
-                    WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-                    wf = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "radio:wifi");
-                    wf.setReferenceCounted(false);
-                  }
-                  if (!wl.isHeld()) wl.acquire();
-                  if (!wf.isHeld()) wf.acquire();
-                } else {
-                  if (wl != null && wl.isHeld()) wl.release();
-                  if (wf != null && wf.isHeld()) wf.release();
-                }
+                Intent i = new Intent(this, RadioService.class).setAction("PLAY").putExtra("u", u).putExtra("t", t).putExtra("s", s);
+                ContextCompat.startForegroundService(this, i);
               } catch (Exception e) {}
             }
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              WebView wv = getBridge().getWebView();
+              RadioService.web = new WeakReference<WebView>(wv);
+              wv.addJavascriptInterface(new Object() {
+                @JavascriptInterface public void play(final String u, final String t, final String s) {
+                  h.post(new Runnable() { public void run() {
+                    RadioService r = RadioService.inst;
+                    if (r != null) r.cmdPlay(u, t, s); else startSvc(u, t, s);
+                  } });
+                }
+                @JavascriptInterface public void pause() {
+                  h.post(new Runnable() { public void run() { if (RadioService.inst != null) RadioService.inst.cmdPause(); } });
+                }
+                @JavascriptInterface public void stop() {
+                  h.post(new Runnable() { public void run() { if (RadioService.inst != null) RadioService.inst.stopAll(); } });
+                }
+                @JavascriptInterface public void vol(final float v) {
+                  h.post(new Runnable() { public void run() { if (RadioService.inst != null) RadioService.inst.cmdVol(v); } });
+                }
+                @JavascriptInterface public void fx(final int bs, final int md, final int tr, final int pr, final boolean bo) {
+                  h.post(new Runnable() { public void run() { if (RadioService.inst != null) RadioService.inst.cmdFx(bs, md, tr, pr, bo); } });
+                }
+              }, "RSNative");
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+            }
+
             private void keep() {
               try { WebView w = getBridge().getWebView(); w.onResume(); w.resumeTimers(); } catch (Exception e) {}
             }
             @Override public void onPause() { super.onPause(); keep(); }
             @Override public void onStop() { super.onStop(); keep(); }
-            @Override public void onDestroy() { setWake(false); super.onDestroy(); }
           }
           JAVA
-          sed -i "s#</application>#<meta-data android:name=\"com.google.android.gms.ads.APPLICATION_ID\" android:value=\"ca-app-pub-4323944280961871~4270973293\"/></application>#" android/app/src/main/AndroidManifest.xml
-          sed -i "s/versionCode [0-9]*/versionCode $BUILD/; s/versionName \"[^\"]*\"/versionName \"1.$BUILD\"/" android/app/build.gradle
+          cat > "$DIR/RadioService.java" <<JAVA
+          package $PKG;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.media.audiofx.BassBoost;
+          import android.media.audiofx.Equalizer;
+          import android.media.audiofx.LoudnessEnhancer;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.webkit.WebView;
+          import androidx.core.app.NotificationCompat;
+          import androidx.media3.common.AudioAttributes;
+          import androidx.media3.common.C;
+          import androidx.media3.common.MediaItem;
+          import androidx.media3.common.MediaMetadata;
+          import androidx.media3.common.PlaybackException;
+          import androidx.media3.common.Player;
+          import androidx.media3.exoplayer.DefaultLoadControl;
+          import androidx.media3.exoplayer.ExoPlayer;
+          import java.lang.ref.WeakReference;
+          import org.json.JSONObject;
+
+          public class RadioService extends Service {
+            static RadioService inst;
+            static WeakReference<WebView> web;
+            static final String CH = "radio_play";
+            static final int ID = 7;
+            private ExoPlayer p;
+            private String title = "Radio Savidya";
+            private String sub = "";
+            private boolean isPlay = false;
+            private int fxId = -1;
+            private Equalizer eq;
+            private BassBoost bb;
+            private LoudnessEnhancer le;
+            private float vol = 0.9f;
+            private int fBass = 0, fMid = 0, fTre = 0, fPre = 0;
+            private boolean fBoost = true;
+
+            static void emit(String t, String d) {
+              WeakReference<WebView> r = web;
+              final WebView w = r == null ? null : r.get();
+              if (w == null) return;
+              final String js = "window.RSEv&&RSEv('" + t + "'," + d + ")";
+              w.post(new Runnable() { public void run() { w.evaluateJavascript(js, null); } });
+            }
+
+            @Override public IBinder onBind(Intent i) { return null; }
+
+            @Override public void onCreate() {
+              super.onCreate();
+              inst = this;
+              if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel c = new NotificationChannel(CH, "Radio playback", NotificationManager.IMPORTANCE_LOW);
+                ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(c);
+              }
+              DefaultLoadControl lc = new DefaultLoadControl.Builder().setBufferDurationsMs(20000, 60000, 2500, 6000).build();
+              AudioAttributes aa = new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build();
+              p = new ExoPlayer.Builder(this).setLoadControl(lc).setAudioAttributes(aa, true).setHandleAudioBecomingNoisy(true).setWakeMode(C.WAKE_MODE_NETWORK).build();
+              p.addListener(new Player.Listener() {
+                @Override public void onPlaybackStateChanged(int s) {
+                  if (s == Player.STATE_READY) attachFx();
+                  String n = s == Player.STATE_BUFFERING ? "buffering" : s == Player.STATE_READY ? "ready" : s == Player.STATE_ENDED ? "ended" : "idle";
+                  emit("state", "'" + n + "'");
+                }
+                @Override public void onIsPlayingChanged(boolean ip) { emit("playing", ip ? "true" : "false"); }
+                @Override public void onPlayWhenReadyChanged(boolean pw, int reason) {
+                  isPlay = pw;
+                  notifyNow();
+                  emit("pw", pw ? "true" : "false");
+                }
+                @Override public void onPlayerError(PlaybackException e) { emit("error", "'" + e.getErrorCodeName() + "'"); }
+                @Override public void onMediaMetadataChanged(MediaMetadata m) {
+                  if (m.title != null) emit("title", JSONObject.quote(m.title.toString()));
+                }
+              });
+            }
+
+            @Override public int onStartCommand(Intent in, int flags, int startId) {
+              String a = in == null ? null : in.getAction();
+              if ("STOP".equals(a)) { stopAll(); return START_NOT_STICKY; }
+              startFg();
+              if ("PLAY".equals(a)) doPlay(in.getStringExtra("u"), in.getStringExtra("t"), in.getStringExtra("s"));
+              else if ("TOGGLE".equals(a)) emit("cmd", "'toggle'");
+              else if ("NEXT".equals(a)) emit("cmd", "'next'");
+              else if ("PREV".equals(a)) emit("cmd", "'prev'");
+              return START_NOT_STICKY;
+            }
+
+            void cmdPlay(String u, String t, String s) { startFg(); doPlay(u, t, s); }
+            private void doPlay(String u, String t, String s) {
+              title = t == null ? "Radio Savidya" : t;
+              sub = s == null ? "" : s;
+              p.setMediaItem(MediaItem.fromUri(u));
+              p.prepare();
+              p.setVolume(vol);
+              p.setPlayWhenReady(true);
+              notifyNow();
+            }
+            void cmdPause() { p.pause(); }
+            void cmdVol(float v) { vol = v; p.setVolume(v); }
+            void cmdFx(int b, int m, int t, int pre, boolean boost) { fBass = b; fMid = m; fTre = t; fPre = pre; fBoost = boost; applyFx(); }
+            void stopAll() {
+              try { p.stop(); } catch (Exception e) {}
+              stopForeground(true);
+              stopSelf();
+            }
+
+            private PendingIntent act(String a) {
+              return PendingIntent.getService(this, a.hashCode(), new Intent(this, RadioService.class).setAction(a), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            }
+            private Notification build() {
+              PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              NotificationCompat.Builder b = new NotificationCompat.Builder(this, CH)
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentTitle(title)
+                .setContentText(sub.length() == 0 ? "Radio Savidya" : sub)
+                .setContentIntent(open)
+                .setOngoing(isPlay)
+                .setOnlyAlertOnce(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .addAction(android.R.drawable.ic_media_previous, "Previous", act("PREV"))
+                .addAction(isPlay ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play, isPlay ? "Pause" : "Play", act("TOGGLE"))
+                .addAction(android.R.drawable.ic_media_next, "Next", act("NEXT"))
+                .setStyle(new androidx.media.app.NotificationCompat.MediaStyle().setShowActionsInCompactView(0, 1, 2));
+              return b.build();
+            }
+            private void startFg() { try { startForeground(ID, build()); } catch (Exception e) {} }
+            private void notifyNow() {
+              try {
+                if (isPlay) startForeground(ID, build());
+                else {
+                  stopForeground(false);
+                  ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(ID, build());
+                }
+              } catch (Exception e) {}
+            }
+
+            private void releaseFx() {
+              try { if (le != null) le.release(); } catch (Throwable e) {}
+              try { if (eq != null) eq.release(); } catch (Throwable e) {}
+              try { if (bb != null) bb.release(); } catch (Throwable e) {}
+              le = null; eq = null; bb = null;
+            }
+            private void attachFx() {
+              int id = p.getAudioSessionId();
+              if (id == C.AUDIO_SESSION_ID_UNSET || id == fxId) return;
+              fxId = id;
+              releaseFx();
+              try { le = new LoudnessEnhancer(id); } catch (Throwable e) {}
+              try { eq = new Equalizer(0, id); } catch (Throwable e) {}
+              try { bb = new BassBoost((short) 0, id); } catch (Throwable e) {}
+              applyFx();
+            }
+            private void applyFx() {
+              try {
+                if (le != null) { le.setTargetGain(Math.max(0, (fBoost ? 600 : 0) + fPre * 100)); le.setEnabled(true); }
+                if (eq != null) {
+                  short n = eq.getNumberOfBands();
+                  short[] r = eq.getBandLevelRange();
+                  for (short i = 0; i < n; i++) {
+                    float pos = n > 1 ? i / (float) (n - 1) : 0f;
+                    int db = pos < 0.34f ? fBass : pos < 0.67f ? fMid : fTre;
+                    eq.setBandLevel(i, (short) Math.max(r[0], Math.min(r[1], db * 100)));
+                  }
+                  eq.setEnabled(true);
+                }
+                if (bb != null) { bb.setStrength((short) Math.max(0, Math.min(1000, fBass * 60))); bb.setEnabled(fBass > 0); }
+              } catch (Throwable e) {}
+            }
+
+            @Override public void onTaskRemoved(Intent r) { if (!isPlay) stopAll(); }
+            @Override public void onDestroy() {
+              releaseFx();
+              try { p.release(); } catch (Exception e) {}
+              inst = null;
+              super.onDestroy();
+            }
+          }
+          JAVA
       - name: App icon and splash from logo
         run: |
           pip install pillow -q
@@ -128,6 +334,9 @@ jobs:
               ic=logo.resize((s,s),Image.LANCZOS); ic.save(f'{d}/ic_launcher.png'); ic.save(f'{d}/ic_launcher_round.png')
               f=s*9//4; k=int(f*.72)
               fg=Image.new('RGBA',(f,f),(0,0,0,0)); l=logo.resize((k,k),Image.LANCZOS); fg.paste(l,((f-k)//2,(f-k)//2),l); fg.save(f'{d}/ic_launcher_foreground.png')
+          ad='<?xml version="1.0" encoding="utf-8"?><adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@color/ic_launcher_background"/><foreground android:drawable="@mipmap/ic_launcher_foreground"/></adaptive-icon>'
+          os.makedirs(f'{res}/mipmap-anydpi-v26',exist_ok=True)
+          for nm in ('ic_launcher','ic_launcher_round'): open(f'{res}/mipmap-anydpi-v26/{nm}.xml','w').write(ad)
           open(f'{res}/values/ic_launcher_background.xml','w').write('<?xml version="1.0" encoding="utf-8"?><resources><color name="ic_launcher_background">#061233</color></resources>')
           for p in glob.glob(res+'/**/splash.png',recursive=True):
               w,h=Image.open(p).size; m=min(w,h)//2
