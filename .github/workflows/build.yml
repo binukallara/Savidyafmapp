@@ -77,6 +77,7 @@ jobs:
               implementation 'androidx.media3:media3-exoplayer:1.4.1'
               implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
               implementation 'androidx.media:media:1.7.0'
+              implementation 'androidx.media3:media3-session:1.4.1'
           }
           GRADLE
           cat > "$DIR/MainActivity.java" <<JAVA
@@ -96,9 +97,9 @@ jobs:
           public class MainActivity extends BridgeActivity {
             private final Handler h = new Handler(Looper.getMainLooper());
 
-            private void startSvc(final String u, final String t, final String s) {
+            private void startSvc(final String u, final String t, final String s, final String l) {
               try {
-                Intent i = new Intent(this, RadioService.class).setAction("PLAY").putExtra("u", u).putExtra("t", t).putExtra("s", s);
+                Intent i = new Intent(this, RadioService.class).setAction("PLAY").putExtra("u", u).putExtra("t", t).putExtra("s", s).putExtra("l", l);
                 ContextCompat.startForegroundService(this, i);
               } catch (Exception e) {}
             }
@@ -108,10 +109,10 @@ jobs:
               WebView wv = getBridge().getWebView();
               RadioService.web = new WeakReference<WebView>(wv);
               wv.addJavascriptInterface(new Object() {
-                @JavascriptInterface public void play(final String u, final String t, final String s) {
+                @JavascriptInterface public void play(final String u, final String t, final String s, final String l) {
                   h.post(new Runnable() { public void run() {
                     RadioService r = RadioService.inst;
-                    if (r != null) r.cmdPlay(u, t, s); else startSvc(u, t, s);
+                    if (r != null) r.cmdPlay(u, t, s, l); else startSvc(u, t, s, l);
                   } });
                 }
                 @JavascriptInterface public void pause() {
@@ -146,6 +147,7 @@ jobs:
           import android.app.Service;
           import android.content.Intent;
           import android.media.audiofx.BassBoost;
+          import android.net.Uri;
           import android.media.audiofx.Equalizer;
           import android.media.audiofx.LoudnessEnhancer;
           import android.os.Build;
@@ -154,12 +156,15 @@ jobs:
           import androidx.core.app.NotificationCompat;
           import androidx.media3.common.AudioAttributes;
           import androidx.media3.common.C;
+          import androidx.media3.common.ForwardingPlayer;
           import androidx.media3.common.MediaItem;
           import androidx.media3.common.MediaMetadata;
           import androidx.media3.common.PlaybackException;
           import androidx.media3.common.Player;
           import androidx.media3.exoplayer.DefaultLoadControl;
           import androidx.media3.exoplayer.ExoPlayer;
+          import androidx.media3.session.MediaSession;
+          import androidx.media3.session.MediaStyleNotificationHelper;
           import java.lang.ref.WeakReference;
           import org.json.JSONObject;
 
@@ -169,6 +174,8 @@ jobs:
             static final String CH = "radio_play";
             static final int ID = 7;
             private ExoPlayer p;
+            private MediaSession session;
+            private String song = "";
             private String title = "Radio Savidya";
             private String sub = "";
             private boolean isPlay = false;
@@ -200,6 +207,23 @@ jobs:
               DefaultLoadControl lc = new DefaultLoadControl.Builder().setBufferDurationsMs(20000, 60000, 2500, 6000).build();
               AudioAttributes aa = new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build();
               p = new ExoPlayer.Builder(this).setLoadControl(lc).setAudioAttributes(aa, true).setHandleAudioBecomingNoisy(true).setWakeMode(C.WAKE_MODE_NETWORK).build();
+              Player fp = new ForwardingPlayer(p) {
+                @Override public Player.Commands getAvailableCommands() {
+                  return super.getAvailableCommands().buildUpon().addAll(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM).build();
+                }
+                @Override public boolean isCommandAvailable(int c) {
+                  return c == Player.COMMAND_SEEK_TO_NEXT || c == Player.COMMAND_SEEK_TO_PREVIOUS || c == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM || c == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM || super.isCommandAvailable(c);
+                }
+                @Override public boolean hasNextMediaItem() { return true; }
+                @Override public boolean hasPreviousMediaItem() { return true; }
+                @Override public void seekToNext() { emit("cmd", "'next'"); }
+                @Override public void seekToNextMediaItem() { emit("cmd", "'next'"); }
+                @Override public void seekToPrevious() { emit("cmd", "'prev'"); }
+                @Override public void seekToPreviousMediaItem() { emit("cmd", "'prev'"); }
+                @Override public void play() { emit("cmd", "'resume'"); }
+                @Override public void setPlayWhenReady(boolean pw) { if (pw) emit("cmd", "'resume'"); else super.setPlayWhenReady(false); }
+              };
+              session = new MediaSession.Builder(this, fp).build();
               p.addListener(new Player.Listener() {
                 @Override public void onPlaybackStateChanged(int s) {
                   if (s == Player.STATE_READY) attachFx();
@@ -214,7 +238,11 @@ jobs:
                 }
                 @Override public void onPlayerError(PlaybackException e) { emit("error", "'" + e.getErrorCodeName() + "'"); }
                 @Override public void onMediaMetadataChanged(MediaMetadata m) {
-                  if (m.title != null) emit("title", JSONObject.quote(m.title.toString()));
+                  if (m.title != null) {
+                    String tt = m.title.toString();
+                    emit("title", JSONObject.quote(tt));
+                    if (!tt.equals(title) && !tt.equals(song)) { song = tt; notifyNow(); }
+                  }
                 }
               });
             }
@@ -223,18 +251,21 @@ jobs:
               String a = in == null ? null : in.getAction();
               if ("STOP".equals(a)) { stopAll(); return START_NOT_STICKY; }
               startFg();
-              if ("PLAY".equals(a)) doPlay(in.getStringExtra("u"), in.getStringExtra("t"), in.getStringExtra("s"));
+              if ("PLAY".equals(a)) doPlay(in.getStringExtra("u"), in.getStringExtra("t"), in.getStringExtra("s"), in.getStringExtra("l"));
               else if ("TOGGLE".equals(a)) emit("cmd", "'toggle'");
               else if ("NEXT".equals(a)) emit("cmd", "'next'");
               else if ("PREV".equals(a)) emit("cmd", "'prev'");
               return START_NOT_STICKY;
             }
 
-            void cmdPlay(String u, String t, String s) { startFg(); doPlay(u, t, s); }
-            private void doPlay(String u, String t, String s) {
+            void cmdPlay(String u, String t, String s, String l) { startFg(); doPlay(u, t, s, l); }
+            private void doPlay(String u, String t, String s, String l) {
               title = t == null ? "Radio Savidya" : t;
               sub = s == null ? "" : s;
-              p.setMediaItem(MediaItem.fromUri(u));
+              song = "";
+              MediaMetadata.Builder mb = new MediaMetadata.Builder().setTitle(title).setArtist(title).setAlbumTitle(sub);
+              if (l != null && l.startsWith("http")) mb.setArtworkUri(Uri.parse(l));
+              p.setMediaItem(new MediaItem.Builder().setUri(u).setMediaMetadata(mb.build()).build());
               p.prepare();
               p.setVolume(vol);
               p.setPlayWhenReady(true);
@@ -257,7 +288,7 @@ jobs:
               NotificationCompat.Builder b = new NotificationCompat.Builder(this, CH)
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .setContentTitle(title)
-                .setContentText(sub.length() == 0 ? "Radio Savidya" : sub)
+                .setContentText(song.length() > 0 ? song : (sub.length() == 0 ? "Radio Savidya" : sub))
                 .setContentIntent(open)
                 .setOngoing(isPlay)
                 .setOnlyAlertOnce(true)
@@ -265,7 +296,7 @@ jobs:
                 .addAction(android.R.drawable.ic_media_previous, "Previous", act("PREV"))
                 .addAction(isPlay ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play, isPlay ? "Pause" : "Play", act("TOGGLE"))
                 .addAction(android.R.drawable.ic_media_next, "Next", act("NEXT"))
-                .setStyle(new androidx.media.app.NotificationCompat.MediaStyle().setShowActionsInCompactView(0, 1, 2));
+                .setStyle(new MediaStyleNotificationHelper.MediaStyle(session).setShowActionsInCompactView(0, 1, 2));
               return b.build();
             }
             private void startFg() { try { startForeground(ID, build()); } catch (Exception e) {} }
@@ -315,6 +346,7 @@ jobs:
             @Override public void onTaskRemoved(Intent r) { if (!isPlay) stopAll(); }
             @Override public void onDestroy() {
               releaseFx();
+              try { if (session != null) { session.release(); session = null; } } catch (Exception e) {}
               try { p.release(); } catch (Exception e) {}
               inst = null;
               super.onDestroy();
