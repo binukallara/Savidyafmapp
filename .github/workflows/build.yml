@@ -116,6 +116,7 @@ jobs:
                     if (r != null) r.cmdPlay(u, t, s, l, m, v); else startSvc(u, t, s, l, m, v);
                   } });
                 }
+                @JavascriptInterface public int api() { return 2; }
                 @JavascriptInterface public void pause() {
                   h.post(new Runnable() { public void run() { if (RadioService.inst != null) RadioService.inst.cmdPause(); } });
                 }
@@ -484,6 +485,19 @@ jobs:
                 out.flip();
                 return;
               }
+              int startPos = in.position();
+              try {
+                process(in, out, remaining);
+              } catch (Throwable t) {
+                active = false;
+                in.position(startPos);
+                out.clear();
+                out.put(in);
+                out.flip();
+              }
+            }
+
+            private void process(ByteBuffer in, ByteBuffer out, int remaining) {
               int frames = remaining / (2 * ch);
               boolean wideOn = ch == 2 && wide > 0.01f;
               double wd = 1.0 + wide * 1.2;
