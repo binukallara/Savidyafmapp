@@ -68,7 +68,7 @@ jobs:
           MA=$(find android/app/src/main/java -name MainActivity.java | head -1)
           DIR=$(dirname "$MA")
           PKG=$(grep -m1 '^package' "$MA" | sed 's/package //;s/;//')
-          sed -i 's#</manifest>#<uses-permission android:name="android.permission.WAKE_LOCK"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/><uses-permission android:name="android.permission.POST_NOTIFICATIONS"/></manifest>#' $M
+          sed -i 's#</manifest>#<uses-permission android:name="android.permission.WAKE_LOCK"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/><uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><queries><intent><action android:name="android.media.action.DISPLAY_AUDIO_EFFECT_CONTROL_PANEL"/></intent></queries></manifest>#' $M
           grep -q usesCleartextTraffic $M || sed -i 's#<application#<application android:usesCleartextTraffic="true"#' $M
           sed -i "s#</application>#<service android:name=\"$PKG.RadioService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\"/><meta-data android:name=\"com.google.android.gms.ads.APPLICATION_ID\" android:value=\"ca-app-pub-4323944280961871~4270973293\"/></application>#" $M
           sed -i "s/versionCode [0-9]*/versionCode $BUILD/; s/versionName \"[^\"]*\"/versionName \"1.$BUILD\"/" android/app/build.gradle
@@ -83,6 +83,7 @@ jobs:
           cat > "$DIR/MainActivity.java" <<JAVA
           package $PKG;
           import android.Manifest;
+          import android.media.audiofx.AudioEffect;
           import android.content.Intent;
           import android.os.Build;
           import android.os.Bundle;
@@ -97,9 +98,9 @@ jobs:
           public class MainActivity extends BridgeActivity {
             private final Handler h = new Handler(Looper.getMainLooper());
 
-            private void startSvc(final String u, final String t, final String s, final String l) {
+            private void startSvc(final String u, final String t, final String s, final String l, final int m, final boolean v) {
               try {
-                Intent i = new Intent(this, RadioService.class).setAction("PLAY").putExtra("u", u).putExtra("t", t).putExtra("s", s).putExtra("l", l);
+                Intent i = new Intent(this, RadioService.class).setAction("PLAY").putExtra("u", u).putExtra("t", t).putExtra("s", s).putExtra("l", l).putExtra("m", m).putExtra("v", v);
                 ContextCompat.startForegroundService(this, i);
               } catch (Exception e) {}
             }
@@ -109,10 +110,10 @@ jobs:
               WebView wv = getBridge().getWebView();
               RadioService.web = new WeakReference<WebView>(wv);
               wv.addJavascriptInterface(new Object() {
-                @JavascriptInterface public void play(final String u, final String t, final String s, final String l) {
+                @JavascriptInterface public void play(final String u, final String t, final String s, final String l, final int m, final boolean v) {
                   h.post(new Runnable() { public void run() {
                     RadioService r = RadioService.inst;
-                    if (r != null) r.cmdPlay(u, t, s, l); else startSvc(u, t, s, l);
+                    if (r != null) r.cmdPlay(u, t, s, l, m, v); else startSvc(u, t, s, l, m, v);
                   } });
                 }
                 @JavascriptInterface public void pause() {
@@ -124,8 +125,19 @@ jobs:
                 @JavascriptInterface public void vol(final float v) {
                   h.post(new Runnable() { public void run() { if (RadioService.inst != null) RadioService.inst.cmdVol(v); } });
                 }
-                @JavascriptInterface public void fx(final int bs, final int md, final int tr, final int pr, final boolean bo) {
-                  h.post(new Runnable() { public void run() { if (RadioService.inst != null) RadioService.inst.cmdFx(bs, md, tr, pr, bo); } });
+                @JavascriptInterface public void fx(final String csv, final int pre, final int wide, final int bass, final int loud) {
+                  h.post(new Runnable() { public void run() { if (RadioService.inst != null) RadioService.inst.cmdFx(csv, pre, wide, bass, loud); } });
+                }
+                @JavascriptInterface public boolean sysEq() {
+                  RadioService r = RadioService.inst;
+                  if (r == null || r.sessionId() <= 0) return false;
+                  final Intent i = new Intent(AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL);
+                  i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, r.sessionId());
+                  i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, getPackageName());
+                  i.putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC);
+                  if (i.resolveActivity(getPackageManager()) == null) return false;
+                  runOnUiThread(new Runnable() { public void run() { try { startActivityForResult(i, 2); } catch (Exception e) {} } });
+                  return true;
                 }
               }, "RSNative");
               if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
@@ -145,11 +157,12 @@ jobs:
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.app.Service;
+          import android.content.Context;
           import android.content.Intent;
+          import android.media.audiofx.AudioEffect;
           import android.media.audiofx.BassBoost;
-          import android.net.Uri;
-          import android.media.audiofx.Equalizer;
           import android.media.audiofx.LoudnessEnhancer;
+          import android.net.Uri;
           import android.os.Build;
           import android.os.IBinder;
           import android.webkit.WebView;
@@ -162,7 +175,10 @@ jobs:
           import androidx.media3.common.PlaybackException;
           import androidx.media3.common.Player;
           import androidx.media3.exoplayer.DefaultLoadControl;
+          import androidx.media3.exoplayer.DefaultRenderersFactory;
           import androidx.media3.exoplayer.ExoPlayer;
+          import androidx.media3.exoplayer.audio.AudioSink;
+          import androidx.media3.exoplayer.audio.DefaultAudioSink;
           import androidx.media3.session.MediaSession;
           import androidx.media3.session.MediaStyleNotificationHelper;
           import java.lang.ref.WeakReference;
@@ -175,17 +191,18 @@ jobs:
             static final int ID = 7;
             private ExoPlayer p;
             private MediaSession session;
-            private String song = "";
+            private final EqProcessor eqp = new EqProcessor();
+            private int bufMode = -1;
+            private boolean saver = false;
             private String title = "Radio Savidya";
             private String sub = "";
+            private String song = "";
             private boolean isPlay = false;
             private int fxId = -1;
-            private Equalizer eq;
             private BassBoost bb;
             private LoudnessEnhancer le;
             private float vol = 0.9f;
-            private int fBass = 0, fMid = 0, fTre = 0, fPre = 0;
-            private boolean fBoost = true;
+            private int fBass = 0, fLoud = 6;
 
             static void emit(String t, String d) {
               WeakReference<WebView> r = web;
@@ -195,19 +212,30 @@ jobs:
               w.post(new Runnable() { public void run() { w.evaluateJavascript(js, null); } });
             }
 
-            @Override public IBinder onBind(Intent i) { return null; }
-
-            @Override public void onCreate() {
-              super.onCreate();
-              inst = this;
-              if (Build.VERSION.SDK_INT >= 26) {
-                NotificationChannel c = new NotificationChannel(CH, "Radio playback", NotificationManager.IMPORTANCE_LOW);
-                ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(c);
+            private final Player.Listener listener = new Player.Listener() {
+              @Override public void onPlaybackStateChanged(int s) {
+                if (s == Player.STATE_READY) attachFx();
+                String n = s == Player.STATE_BUFFERING ? "buffering" : s == Player.STATE_READY ? "ready" : s == Player.STATE_ENDED ? "ended" : "idle";
+                emit("state", "'" + n + "'");
               }
-              DefaultLoadControl lc = new DefaultLoadControl.Builder().setBufferDurationsMs(20000, 60000, 2500, 6000).build();
-              AudioAttributes aa = new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build();
-              p = new ExoPlayer.Builder(this).setLoadControl(lc).setAudioAttributes(aa, true).setHandleAudioBecomingNoisy(true).setWakeMode(C.WAKE_MODE_NETWORK).build();
-              Player fp = new ForwardingPlayer(p) {
+              @Override public void onIsPlayingChanged(boolean ip) { emit("playing", ip ? "true" : "false"); }
+              @Override public void onPlayWhenReadyChanged(boolean pw, int reason) {
+                isPlay = pw;
+                notifyNow();
+                emit("pw", pw ? "true" : "false");
+              }
+              @Override public void onPlayerError(PlaybackException e) { emit("error", "'" + e.getErrorCodeName() + "'"); }
+              @Override public void onMediaMetadataChanged(MediaMetadata m) {
+                if (m.title != null) {
+                  String tt = m.title.toString();
+                  emit("title", JSONObject.quote(tt));
+                  if (!tt.equals(title) && !tt.equals(song)) { song = tt; notifyNow(); }
+                }
+              }
+            };
+
+            private Player wrap(ExoPlayer ex) {
+              return new ForwardingPlayer(ex) {
                 @Override public Player.Commands getAvailableCommands() {
                   return super.getAvailableCommands().buildUpon().addAll(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM).build();
                 }
@@ -223,46 +251,66 @@ jobs:
                 @Override public void play() { emit("cmd", "'resume'"); }
                 @Override public void setPlayWhenReady(boolean pw) { if (pw) emit("cmd", "'resume'"); else super.setPlayWhenReady(false); }
               };
-              session = new MediaSession.Builder(this, fp).build();
-              p.addListener(new Player.Listener() {
-                @Override public void onPlaybackStateChanged(int s) {
-                  if (s == Player.STATE_READY) attachFx();
-                  String n = s == Player.STATE_BUFFERING ? "buffering" : s == Player.STATE_READY ? "ready" : s == Player.STATE_ENDED ? "ended" : "idle";
-                  emit("state", "'" + n + "'");
+            }
+
+            private void buildPlayer(int mode) {
+              int[] b = mode == 0 ? new int[]{5000, 20000, 1500, 3000} : mode == 2 ? new int[]{40000, 120000, 4000, 10000} : new int[]{20000, 60000, 2500, 6000};
+              DefaultLoadControl lc = new DefaultLoadControl.Builder().setBufferDurationsMs(b[0], b[1], b[2], b[3]).build();
+              AudioAttributes aa = new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build();
+              DefaultRenderersFactory rf = new DefaultRenderersFactory(this) {
+                @Override protected AudioSink buildAudioSink(Context ctx, boolean floatOut, boolean trackParams) {
+                  return new DefaultAudioSink.Builder(ctx)
+                    .setEnableFloatOutput(floatOut)
+                    .setEnableAudioTrackPlaybackParams(trackParams)
+                    .setAudioProcessorChain(new DefaultAudioSink.DefaultAudioProcessorChain(eqp))
+                    .build();
                 }
-                @Override public void onIsPlayingChanged(boolean ip) { emit("playing", ip ? "true" : "false"); }
-                @Override public void onPlayWhenReadyChanged(boolean pw, int reason) {
-                  isPlay = pw;
-                  notifyNow();
-                  emit("pw", pw ? "true" : "false");
-                }
-                @Override public void onPlayerError(PlaybackException e) { emit("error", "'" + e.getErrorCodeName() + "'"); }
-                @Override public void onMediaMetadataChanged(MediaMetadata m) {
-                  if (m.title != null) {
-                    String tt = m.title.toString();
-                    emit("title", JSONObject.quote(tt));
-                    if (!tt.equals(title) && !tt.equals(song)) { song = tt; notifyNow(); }
-                  }
-                }
-              });
+              };
+              ExoPlayer np = new ExoPlayer.Builder(this, rf).setLoadControl(lc).setAudioAttributes(aa, true).setHandleAudioBecomingNoisy(true).setWakeMode(C.WAKE_MODE_NETWORK).build();
+              np.addListener(listener);
+              Player fp = wrap(np);
+              ExoPlayer old = p;
+              p = np;
+              bufMode = mode;
+              fxId = -1;
+              if (session == null) session = new MediaSession.Builder(this, fp).build(); else session.setPlayer(fp);
+              if (old != null) { try { old.release(); } catch (Exception e) {} }
+              applySaver();
+            }
+            private void applySaver() {
+              try { p.setTrackSelectionParameters(p.getTrackSelectionParameters().buildUpon().setMaxAudioBitrate(saver ? 64000 : Integer.MAX_VALUE).build()); } catch (Exception e) {}
+            }
+
+            @Override public IBinder onBind(Intent i) { return null; }
+
+            @Override public void onCreate() {
+              super.onCreate();
+              inst = this;
+              if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel c = new NotificationChannel(CH, "Radio playback", NotificationManager.IMPORTANCE_LOW);
+                ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(c);
+              }
+              buildPlayer(1);
             }
 
             @Override public int onStartCommand(Intent in, int flags, int startId) {
               String a = in == null ? null : in.getAction();
               if ("STOP".equals(a)) { stopAll(); return START_NOT_STICKY; }
               startFg();
-              if ("PLAY".equals(a)) doPlay(in.getStringExtra("u"), in.getStringExtra("t"), in.getStringExtra("s"), in.getStringExtra("l"));
+              if ("PLAY".equals(a)) doPlay(in.getStringExtra("u"), in.getStringExtra("t"), in.getStringExtra("s"), in.getStringExtra("l"), in.getIntExtra("m", 1), in.getBooleanExtra("v", false));
               else if ("TOGGLE".equals(a)) emit("cmd", "'toggle'");
               else if ("NEXT".equals(a)) emit("cmd", "'next'");
               else if ("PREV".equals(a)) emit("cmd", "'prev'");
               return START_NOT_STICKY;
             }
 
-            void cmdPlay(String u, String t, String s, String l) { startFg(); doPlay(u, t, s, l); }
-            private void doPlay(String u, String t, String s, String l) {
+            void cmdPlay(String u, String t, String s, String l, int m, boolean v) { startFg(); doPlay(u, t, s, l, m, v); }
+            private void doPlay(String u, String t, String s, String l, int m, boolean v) {
               title = t == null ? "Radio Savidya" : t;
               sub = s == null ? "" : s;
               song = "";
+              saver = v;
+              if (m != bufMode) buildPlayer(m); else applySaver();
               MediaMetadata.Builder mb = new MediaMetadata.Builder().setTitle(title).setArtist(title).setAlbumTitle(sub);
               if (l != null && l.startsWith("http")) mb.setArtworkUri(Uri.parse(l));
               p.setMediaItem(new MediaItem.Builder().setUri(u).setMediaMetadata(mb.build()).build());
@@ -273,9 +321,19 @@ jobs:
             }
             void cmdPause() { p.pause(); }
             void cmdVol(float v) { vol = v; p.setVolume(v); }
-            void cmdFx(int b, int m, int t, int pre, boolean boost) { fBass = b; fMid = m; fTre = t; fPre = pre; fBoost = boost; applyFx(); }
+            void cmdFx(String csv, int pre, int wide, int bass, int loud) {
+              float[] g = new float[10];
+              String[] a = csv.split(",");
+              for (int i = 0; i < 10 && i < a.length; i++) { try { g[i] = Float.parseFloat(a[i].trim()); } catch (Exception e) {} }
+              fBass = bass;
+              fLoud = loud;
+              eqp.set(g, pre, wide / 100f);
+              applyFx();
+            }
+            int sessionId() { return fxId; }
             void stopAll() {
               try { p.stop(); } catch (Exception e) {}
+              sysSession(fxId, false);
               stopForeground(true);
               stopSelf();
             }
@@ -310,46 +368,153 @@ jobs:
               } catch (Exception e) {}
             }
 
+            private void sysSession(int id, boolean open) {
+              if (id <= 0) return;
+              try {
+                Intent i = new Intent(open ? AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION : AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION);
+                i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, id);
+                i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, getPackageName());
+                i.putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC);
+                sendBroadcast(i);
+              } catch (Exception e) {}
+            }
             private void releaseFx() {
               try { if (le != null) le.release(); } catch (Throwable e) {}
-              try { if (eq != null) eq.release(); } catch (Throwable e) {}
               try { if (bb != null) bb.release(); } catch (Throwable e) {}
-              le = null; eq = null; bb = null;
+              le = null; bb = null;
             }
             private void attachFx() {
               int id = p.getAudioSessionId();
               if (id == C.AUDIO_SESSION_ID_UNSET || id == fxId) return;
+              sysSession(fxId, false);
               fxId = id;
               releaseFx();
               try { le = new LoudnessEnhancer(id); } catch (Throwable e) {}
-              try { eq = new Equalizer(0, id); } catch (Throwable e) {}
               try { bb = new BassBoost((short) 0, id); } catch (Throwable e) {}
+              sysSession(id, true);
               applyFx();
             }
             private void applyFx() {
               try {
-                if (le != null) { le.setTargetGain(Math.max(0, (fBoost ? 600 : 0) + fPre * 100)); le.setEnabled(true); }
-                if (eq != null) {
-                  short n = eq.getNumberOfBands();
-                  short[] r = eq.getBandLevelRange();
-                  for (short i = 0; i < n; i++) {
-                    float pos = n > 1 ? i / (float) (n - 1) : 0f;
-                    int db = pos < 0.34f ? fBass : pos < 0.67f ? fMid : fTre;
-                    eq.setBandLevel(i, (short) Math.max(r[0], Math.min(r[1], db * 100)));
-                  }
-                  eq.setEnabled(true);
-                }
-                if (bb != null) { bb.setStrength((short) Math.max(0, Math.min(1000, fBass * 60))); bb.setEnabled(fBass > 0); }
+                if (le != null) { le.setTargetGain(Math.max(0, fLoud * 100)); le.setEnabled(fLoud > 0); }
+                if (bb != null) { bb.setStrength((short) Math.max(0, Math.min(1000, fBass * 80))); bb.setEnabled(fBass > 0); }
               } catch (Throwable e) {}
             }
 
             @Override public void onTaskRemoved(Intent r) { if (!isPlay) stopAll(); }
             @Override public void onDestroy() {
+              sysSession(fxId, false);
               releaseFx();
               try { if (session != null) { session.release(); session = null; } } catch (Exception e) {}
               try { p.release(); } catch (Exception e) {}
               inst = null;
               super.onDestroy();
+            }
+          }
+          JAVA
+          cat > "$DIR/EqProcessor.java" <<JAVA
+          package $PKG;
+          import androidx.media3.common.C;
+          import androidx.media3.common.audio.BaseAudioProcessor;
+          import java.nio.ByteBuffer;
+
+          public class EqProcessor extends BaseAudioProcessor {
+            static final float[] F = {31f, 62f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f};
+            private final float[] gain = new float[10];
+            private volatile float pre = 0f;
+            private volatile float wide = 0f;
+            private volatile boolean dirty = true;
+            private int ch = 2;
+            private int sr = 44100;
+            private final double[][] co = new double[10][5];
+            private final double[][][] st = new double[10][8][2];
+            private final boolean[] bandOn = new boolean[10];
+            private final double[] tmp = new double[8];
+            private boolean active = false;
+            private float preGain = 1f;
+
+            public void set(float[] g, float preDb, float w) {
+              for (int i = 0; i < 10 && i < g.length; i++) gain[i] = g[i];
+              pre = preDb;
+              wide = w;
+              dirty = true;
+            }
+
+            @Override protected AudioFormat onConfigure(AudioFormat in) throws UnhandledAudioFormatException {
+              if (in.encoding != C.ENCODING_PCM_16BIT || in.channelCount > 8 || in.channelCount < 1) return AudioFormat.NOT_SET;
+              ch = in.channelCount;
+              sr = in.sampleRate;
+              dirty = true;
+              return in;
+            }
+
+            private void recalc() {
+              dirty = false;
+              float mx = 0f;
+              boolean any = false;
+              for (int b = 0; b < 10; b++) {
+                float g = gain[b];
+                if (g > mx) mx = g;
+                bandOn[b] = Math.abs(g) > 0.05f && F[b] < sr / 2.2f;
+                if (!bandOn[b]) continue;
+                double A = Math.pow(10, g / 40.0);
+                double w0 = 2 * Math.PI * F[b] / sr;
+                double al = Math.sin(w0) / (2 * 1.4);
+                double cw = Math.cos(w0);
+                double a0 = 1 + al / A;
+                co[b][0] = (1 + al * A) / a0;
+                co[b][1] = -2 * cw / a0;
+                co[b][2] = (1 - al * A) / a0;
+                co[b][3] = -2 * cw / a0;
+                co[b][4] = (1 - al / A) / a0;
+                any = true;
+              }
+              float p = pre - 0.5f * mx;
+              preGain = (float) Math.pow(10, p / 20.0);
+              active = any || Math.abs(p) > 0.05f || wide > 0.01f;
+            }
+
+            @Override public void queueInput(ByteBuffer in) {
+              int remaining = in.remaining();
+              if (remaining == 0) return;
+              ByteBuffer out = replaceOutputBuffer(remaining);
+              if (dirty) recalc();
+              if (!active) {
+                out.put(in);
+                out.flip();
+                return;
+              }
+              int frames = remaining / (2 * ch);
+              boolean wideOn = ch == 2 && wide > 0.01f;
+              double wd = 1.0 + wide * 1.2;
+              for (int f = 0; f < frames; f++) {
+                for (int c = 0; c < ch; c++) tmp[c] = in.getShort() * (double) preGain;
+                for (int b = 0; b < 10; b++) {
+                  if (!bandOn[b]) continue;
+                  double[] k = co[b];
+                  for (int c = 0; c < ch; c++) {
+                    double x = tmp[c];
+                    double y = k[0] * x + st[b][c][0];
+                    st[b][c][0] = k[1] * x - k[3] * y + st[b][c][1];
+                    st[b][c][1] = k[2] * x - k[4] * y;
+                    tmp[c] = y;
+                  }
+                }
+                if (wideOn) {
+                  double m = (tmp[0] + tmp[1]) * 0.5;
+                  double d = (tmp[0] - tmp[1]) * 0.5 * wd;
+                  tmp[0] = m + d;
+                  tmp[1] = m - d;
+                }
+                for (int c = 0; c < ch; c++) {
+                  long v = Math.round(tmp[c]);
+                  if (v > 32767) v = 32767;
+                  if (v < -32768) v = -32768;
+                  out.putShort((short) v);
+                }
+              }
+              while (in.hasRemaining()) out.put(in.get());
+              out.flip();
             }
           }
           JAVA
